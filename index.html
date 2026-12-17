@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Alpha Scanner</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; background: #f2f2f2; }
+  #modebar { display: flex; }
+  .mode { flex: 1; padding: 16px 4px; font-size: 15px; font-weight: bold; border: 0; background: #ccc; color: #333; }
+  .mode.active.stockin { background: #1e88e5; color: #fff; }
+  .mode.active.sold { background: #2e7d32; color: #fff; }
+  .mode.active.returned { background: #ef6c00; color: #fff; }
+  .mode.active.damaged { background: #c62828; color: #fff; }
+  #wrap { padding: 12px; }
+  #current { font-size: 22px; font-weight: bold; text-align: center; margin: 6px 0; }
+  #orderbox { background: #fff; padding: 10px; border-radius: 8px; margin: 8px 0; }
+  #orderbox.hidden { display: none; }
+  #orderline { font-size: 18px; margin-bottom: 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 12px; font-size: 18px; margin: 4px 0; border: 1px solid #999; border-radius: 6px; }
+  button.act { width: 100%; padding: 14px; font-size: 17px; margin: 4px 0; border: 0; border-radius: 6px; background: #424242; color: #fff; }
+  #reader { width: 100%; max-width: 420px; margin: 8px auto; }
+  #msg { font-size: 22px; font-weight: bold; text-align: center; padding: 16px; border-radius: 8px; margin: 8px 0; min-height: 28px; background: #fff; }
+  #msg.good { background: #c8e6c9; color: #1b5e20; }
+  #msg.bad { background: #ffcdd2; color: #b71c1c; }
+  #msg.warn { background: #fff9c4; color: #7a6a00; }
+  #status { font-size: 14px; text-align: center; color: #555; margin: 6px 0; }
+  #testbanner { background: #fdd835; text-align: center; font-weight: bold; padding: 6px; display: none; }
+  .row { display: flex; gap: 8px; }
+  .row button { flex: 1; }
+</style>
+</head>
+<body>
+<div id="testbanner">TEST MODE ON: scans are tests</div>
+<div id="modebar">
+  <button class="mode stockin" data-mode="Stock In">STOCK IN</button>
+  <button class="mode sold" data-mode="Sold">SOLD</button>
+  <button class="mode returned" data-mode="Returned">RETURNED</button>
+  <button class="mode damaged" data-mode="Damaged">DAMAGED</button>
+</div>
+<div id="wrap">
+  <div id="current">Pick a mode</div>
+  <input id="packer" placeholder="Packer name">
+  <div id="orderbox" class="hidden">
+    <div id="orderline">Order: none yet</div>
+    <input id="ordertype" placeholder="Type order number if the slip will not scan">
+    <button class="act" id="setorder">Use this order number</button>
+    <button class="act" id="neworder">Next order</button>
+  </div>
+  <div id="reader"></div>
+  <input id="manual" placeholder="Type a piece code if the camera will not scan">
+  <button class="act" id="manualgo">Save typed code</button>
+  <div id="msg">Ready</div>
+  <div id="status"></div>
+  <div class="row">
+    <button class="act" id="undo">Undo last scan</button>
+    <button class="act" id="testtoggle">Test Mode</button>
+  </div>
+  <button class="act" id="resettest">Reset Test</button>
+</div>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+  var API = 'https://script.google.com/macros/s/AKfycbxVC4JIfsKA7MMzQC4iK8suthKkKqO5X_A6R8Oc0zUZZ7Kn8OGWrHd-vAJLCe6cV6xf/exec';
+  var PASS = 'alpha123';
+  var MODE = '', ORDER = '', ORDERCOUNT = 0, TEST = false, LAST = '', LASTTIME = 0;
+  var QKEY = 'alphaQueue';
+  var CODEOK = /^[2-9A-HJKMNP-Z]{6}$/;
+
+  function $(id) { return document.getElementById(id); }
+
+  if (localStorage.getItem('alphaPass') !== PASS) {
+    var p = prompt('Team passcode');
+    if (p !== PASS) { document.body.innerHTML = '<h2 style="padding:20px">Wrong passcode. Reload the page.</h2>'; throw new Error('passcode'); }
+    localStorage.setItem('alphaPass', PASS);
+  }
+
+  function show(text, kind) {
+    var m = $('msg');
+    m.textContent = text;
+    m.className = kind || '';
+    if (navigator.vibrate) navigator.vibrate(kind === 'bad' ? [300, 100, 300] : 100);
+  }
+
+  function call(body, done) {
+    fetch(API, { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { done(j); })
+      .catch(function () { done(null); });
+  }
+
+  function getQ() { try { return JSON.parse(localStorage.getItem(QKEY) || '[]'); } catch (e) { return []; } }
+  function setQ(q) { localStorage.setItem(QKEY, JSON.stringify(q)); updateStatus(); }
+  function updateStatus() {
+    $('status').textContent = (navigator.onLine ? 'Online' : 'OFFLINE') + ' | Waiting to send: ' + getQ().length;
+  }
+
+  function setMode(m) {
+    MODE = m;
+    var buttons = document.querySelectorAll('.mode');
+    for (var i = 0; i < buttons.length; i++) {
+      var b = buttons[i];
+      b.className = 'mode ' + b.className.split(' ')[1] + (b.getAttribute('data-mode') === m ? ' active' : '');
+    }
+    $('current').textContent = 'MODE: ' + m.toUpperCase();
+    $('orderbox').className = (m === 'Sold') ? '' : 'hidden';
+    if (m !== 'Sold') { ORDER = ''; ORDERCOUNT = 0; }
+    showOrder();
+    show('Ready: ' + m, '');
+  }
+
+  function showOrder() {
+    $('orderline').textContent = ORDER ? ('Order ' + ORDER + ' | pieces saved: ' + ORDERCOUNT) : 'Order: none yet. Scan the slip or type the number.';
+  }
+
+  function setOrder(raw) {
+    var o = String(raw || '').replace('#', '').trim();
+    if (!o) { show('Order number is empty', 'bad'); return; }
+    ORDER = o; ORDERCOUNT = 0;
+    $('ordertype').value = '';
+    showOrder();
+    show('Order ' + o + ' set. Now scan the pieces.', 'good');
+  }
+
+  function flush() {
+    var q = getQ();
+    if (!q.length || !navigator.onLine) { updateStatus(); return; }
+    call(q[0], function (r) {
+      if (r === null) { updateStatus(); return; }
+      q = getQ(); q.shift(); setQ(q); flush();
+    });
+  }
+
+  function handle(text) {
+    text = String(text || '').trim().toUpperCase();
+    if (!text) return;
+    if (!MODE) { show('Pick a mode first', 'bad'); return; }
+    var now = Date.now();
+    if (text === LAST && now - LASTTIME < 2500) return;
+    LAST = text; LASTTIME = now;
+    if (MODE === 'Sold' && !CODEOK.test(text)) { setOrder(text); return; }
+    if (!CODEOK.test(text)) { show('Not a piece code: ' + text, 'bad'); return; }
+    if (MODE === 'Sold' && !ORDER) { show('Scan the order slip or type the order number first', 'bad'); return; }
+    var item = { action: 'scan', code: text, mode: MODE, order: ORDER, packer: $('packer').value, test: TEST };
+    function queueIt(msg) {
+      var q = getQ(); q.push(item); setQ(q);
+      show(msg + text, 'warn');
+      if (MODE === 'Sold') { ORDERCOUNT++; showOrder(); }
+    }
+    if (!navigator.onLine) { queueIt('Saved on phone: '); return; }
+    call(item, function (r) {
+      if (r === null) { queueIt('No signal. Saved on phone: '); return; }
+      if (r.ok) {
+        show(text + ': ' + r.message, 'good');
+        if (MODE === 'Sold') { ORDERCOUNT++; showOrder(); }
+      } else {
+        show(text + ': ' + r.message, r.message.indexOf('Already') === 0 ? 'warn' : 'bad');
+      }
+    });
+  }
+
+  function startCamera() {
+    try {
+      var scanner = new Html5Qrcode('reader');
+      scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 250, height: 120 } },
+        function (decoded) { handle(decoded); },
+        function () {}
+      ).catch(function () { show('Camera did not start. Allow the camera, or type the code below.', 'warn'); });
+    } catch (e) { show('Camera not available. Type the code below.', 'warn'); }
+  }
+
+  var mb = document.querySelectorAll('.mode');
+  for (var i = 0; i < mb.length; i++) {
+    mb[i].addEventListener('click', function () { setMode(this.getAttribute('data-mode')); });
+  }
+  $('manualgo').addEventListener('click', function () { handle($('manual').value); $('manual').value = ''; });
+  $('setorder').addEventListener('click', function () { setOrder($('ordertype').value); });
+  $('neworder').addEventListener('click', function () { ORDER = ''; ORDERCOUNT = 0; showOrder(); show('Next order: scan the slip or type the number', ''); });
+  $('undo').addEventListener('click', function () {
+    if (!navigator.onLine) { show('Undo needs internet', 'bad'); return; }
+    call({ action: 'undo', packer: $('packer').value }, function (r) {
+      if (r === null) { show('Undo failed, no signal', 'bad'); return; }
+      show(r.message, r.ok ? 'good' : 'bad');
+    });
+  });
+  $('testtoggle').addEventListener('click', function () {
+    TEST = !TEST;
+    $('testbanner').style.display = TEST ? 'block' : 'none';
+    $('testtoggle').textContent = TEST ? 'Test Mode ON' : 'Test Mode';
+    show(TEST ? 'Test Mode is ON. Scans are tests.' : 'Test Mode is OFF. Scans are real.', TEST ? 'warn' : 'good');
+  });
+  $('resettest').addEventListener('click', function () {
+    if (!navigator.onLine) { show('Reset needs internet', 'bad'); return; }
+    if (!confirm('Put all test scans back to In Stock?')) return;
+    call({ action: 'reset' }, function (r) {
+      if (r === null) { show('Reset failed', 'bad'); return; }
+      show(r.message, 'good');
+    });
+  });
+  window.addEventListener('online', function () { updateStatus(); flush(); });
+  window.addEventListener('offline', updateStatus);
+  $('packer').value = localStorage.getItem('alphaPacker') || '';
+  $('packer').addEventListener('change', function () { localStorage.setItem('alphaPacker', this.value); });
+
+  updateStatus();
+  flush();
+  startCamera();
+</script>
+</body>
+</html>
